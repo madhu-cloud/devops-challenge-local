@@ -1,0 +1,132 @@
+pipeline {
+  agent any
+
+  options {
+    timestamps()
+    ansiColor('xterm')
+    buildDiscarder(logRotator(numToKeepStr: '10'))
+  }
+
+  parameters {
+    string(name: 'IMAGE_TAG', defaultValue: '', description: 'Override image tag (optional)')
+    string(name: 'ROLLBACK_REVISION', defaultValue: '', description: 'If set, perform helm rollback to this revision in production')
+    choice(name: 'DEPLOY_METHOD', choices: ['helm','manifests'], description: 'Use Helm or raw manifests')
+  }
+
+  environment {
+    REGISTRY_HOST = 'localhost:5000'      // port-forward to in-cluster registry
+    IMAGE_NAME    = 'myapp/app'
+    APP_NAME      = 'myapp'
+  }
+
+  stages {
+    stage('Checkout') {
+      steps {
+        checkout scm
+        script {
+          env.GIT_COMMIT_SHORT = sh(returnStdout: true, script: "git rev-parse --short HEAD").trim()
+          currentBuild.displayName = "#${env.BUILD_NUMBER} ${env.GIT_COMMIT_SHORT}"
+          env.BUILD_TAG_FINAL = params.IMAGE_TAG?.trim() ? params.IMAGE_TAG.trim() : "${env.BUILD_NUMBER}-${env.GIT_COMMIT_SHORT}"
+        }
+      }
+    }
+
+    stage('IaC Security Scan (tfsec)') {
+      steps {
+        sh '''
+          if ! command -v tfsec >/dev/null 2>&1; then
+            echo "tfsec not found - please install on Jenkins agent"; exit 1
+          fi
+          tfsec --format junit --out tfsec-report.xml terraform || true
+        '''
+      }
+      post {
+        always {
+          junit allowEmptyResults: true, testResults: 'tfsec-report.xml'
+          archiveArtifacts artifacts: 'tfsec-report.xml', fingerprint: true, allowEmptyArchive: true
+        }
+      }
+    }
+
+    stage('Build & Push Image') {
+      steps {
+        sh '''
+          ./scripts/registry-port-forward.sh >/tmp/registry-fwd.log 2>&1 &
+          sleep 2
+          docker build -t $REGISTRY_HOST/$IMAGE_NAME:$BUILD_TAG_FINAL application
+          docker push $REGISTRY_HOST/$IMAGE_NAME:$BUILD_TAG_FINAL
+        '''
+      }
+    }
+
+    stage('Image Security Scan (trivy)') {
+      steps {
+        sh '''
+          if ! command -v trivy >/dev/null 2>&1; then
+            echo "trivy not found - please install on Jenkins agent"; exit 1
+          fi
+          trivy image --no-progress --format template --template "@/usr/local/share/trivy/templates/junit.tpl"             -o trivy-report.xml $REGISTRY_HOST/$IMAGE_NAME:$BUILD_TAG_FINAL || true
+        '''
+      }
+      post {
+        always {
+          junit allowEmptyResults: true, testResults: 'trivy-report.xml'
+          archiveArtifacts artifacts: 'trivy-report.xml', fingerprint: true, allowEmptyArchive: true
+        }
+      }
+    }
+
+    stage('Deploy to Staging') {
+      steps {
+        script {
+          if (params.DEPLOY_METHOD == 'helm') {
+            sh '''
+              helm upgrade --install $APP_NAME kubernetes/helm-chart                 --namespace staging --create-namespace                 --set image.repository=$REGISTRY_HOST/$IMAGE_NAME                 --set image.tag=$BUILD_TAG_FINAL
+            '''
+          } else {
+            sh '''
+              kubectl -n staging apply -f kubernetes/manifests/staging/
+            '''
+          }
+        }
+      }
+    }
+
+    stage('Approval for Production') {
+      steps { input message: "Promote ${env.BUILD_TAG_FINAL} to production?" }
+    }
+
+    stage('Deploy to Production') {
+      when { expression { return params.ROLLBACK_REVISION?.trim() == '' } }
+      steps {
+        script {
+          if (params.DEPLOY_METHOD == 'helm') {
+            sh '''
+              helm upgrade --install $APP_NAME kubernetes/helm-chart                 --namespace production --create-namespace                 --set image.repository=$REGISTRY_HOST/$IMAGE_NAME                 --set image.tag=$BUILD_TAG_FINAL
+            '''
+          } else {
+            sh '''
+              kubectl -n production apply -f kubernetes/manifests/production/
+            '''
+          }
+        }
+      }
+    }
+
+    stage('Rollback (Production)') {
+      when { expression { return params.ROLLBACK_REVISION?.trim() != '' } }
+      steps {
+        sh '''
+          helm rollback $APP_NAME ${ROLLBACK_REVISION} -n production
+        '''
+      }
+    }
+  }
+
+  post {
+    always {
+      sh 'kubectl get pods -A || true'
+      sh 'helm list -A || true'
+    }
+  }
+}

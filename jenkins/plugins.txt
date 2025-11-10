@@ -1,0 +1,13 @@
+git
+workflow-aggregator
+pipeline-stage-view
+pipeline-utility-steps
+docker-workflow
+credentials
+credentials-binding
+ssh-agent
+blueocean
+junit
+warnings-ng
+configuration-as-code
+generic-webhook-trigger
