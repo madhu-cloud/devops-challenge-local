@@ -1,11 +1,10 @@
 pipeline {
-  agent any
-
-  options {
-    timestamps()
-    ansiColor('xterm')
-    buildDiscarder(logRotator(numToKeepStr: '10'))
-  }
+    agent any
+    options {
+        timestamps()
+        // ansiColor('xterm')  // ❌ comment out or delete this line
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
 
   parameters {
     string(name: 'IMAGE_TAG', defaultValue: '', description: 'Override image tag (optional)')
